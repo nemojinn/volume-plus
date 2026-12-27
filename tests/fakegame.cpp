@@ -40,6 +40,8 @@ static std::vector<std::string> logs;
 static vise_tick_fn tick;
 static vise_key_fn key;
 static bool left_held, triangle, gets_out;
+// While the wheel is open its scripts can't see the buttons, only the controller itself has them.
+static uint32_t* pad;
 static bool game_uses_button;
 static std::vector<std::string> notices;
 static uint32_t refuse_hook = 0;
@@ -109,13 +111,16 @@ static vise_status_t VISE_CALL invoke(void*, uint64_t h, vise_native_ctx_v1* c)
     else if (h == n::AUDIO::_GET_PLAYER_RADIO_STATION_HASH) give({player_station});
     else if (h == n::AUDIO::_GET_ENTITY_RADIO_STATION) give({c->args[0] == ped[0] ? ped_station : car_station});
     else if (h == n::PAD::IS_CONTROL_PRESSED)
-        give({(c->args[1] == hash("input_frontend_left") && left_held) || (c->args[1] == hash("input_script_rup") && triangle) ||
-              (c->args[1] == hash("input_veh_exit") && triangle && gets_out)});
+        give({c->args[1] == hash("input_veh_exit") && triangle && gets_out});
     else { std::printf("unexpected native %llx\n", (unsigned long long)h); return VISE_ERR_NOT_FOUND; }
     return VISE_OK;
 }
 
-static void frames(double seconds = 0.5) { for (double t = 0; t < seconds; t += 0.05) tick(nullptr, 0.05); }
+static void frames(double seconds = 0.5)
+{
+    *pad = (left_held ? 1u << 13 : 0u) | (triangle ? 1u << 3 : 0u);
+    for (double t = 0; t < seconds; t += 0.05) tick(nullptr, 0.05);
+}
 static void press(uint32_t k, int times = 1, uint32_t mods = 0)
 {
     for (int i = 0; i < times; ++i) { key(nullptr, k, 1, mods); key(nullptr, k, 0, mods); }
@@ -124,14 +129,16 @@ static void press(uint32_t k, int times = 1, uint32_t mods = 0)
 
 // The wheel, as its script drives it.
 static uint64_t wheel[64];
-static const uint32_t VERYLOW = 0x4C414201, MAXIMUM = 0x4C414202, VOLUME = 0x4C414203;
+static const uint32_t VERYLOW = 0x4C414201, MAXIMUM = 0x4C414202;
 static const uint64_t MODEL = 0xAAE9639C;
+static const uint64_t PLAY = 0x504C4159; // the words next to X, which are the game's
 static uint64_t at(int offset) { return (uint64_t)wheel + offset; }
 static void open_wheel(uint64_t* who, bool left = true, int early_tab = -1);
 static void tab(int number);
 static void open_wheel(uint64_t* who, bool left, int early_tab)
 {
     std::memset(wheel, 0, sizeof wheel);
+    wheel[0x78 / 8] = PLAY;
     label_text = 0;
     left_held = left;
     run_script(0x5B5EEFFE);
@@ -169,6 +176,7 @@ static std::string file(const std::string& path)
     if (FILE* f = std::fopen(path.c_str(), "rb")) { size_t k; while ((k = std::fread(b, 1, sizeof b, f))) s.append(b, k); std::fclose(f); }
     return s;
 }
+static bool x_is_the_games() { return wheel[0x78 / 8] == PLAY; }
 static bool logged(const char* text) { for (auto& l : logs) if (l.find(text) != l.npos) return true; return false; }
 
 // What VISE's own library offers for the game's texts and messages.
@@ -178,7 +186,7 @@ static void make_ui()
     ui.size = sizeof ui; ui.version = 1; ui.available = 1;
     ui.text_key = [](void*, const char* t, uint32_t* h) {
         const std::string s = t;
-        *h = s == "Very low" ? VERYLOW : s == "Max" ? MAXIMUM : s == "Volume" ? VOLUME : 0;
+        *h = s == "Very low" ? VERYLOW : s == "Max" ? MAXIMUM : 0;
         return *h ? VISE_OK : VISE_ERR_INVALID_ARG;
     };
     ui.notice_show = [](void*, int32_t kind, const char* t, const char* b, uint64_t, float, const char* const*, uint32_t, uint32_t* id) {
@@ -225,6 +233,9 @@ int main(int, char** argv)
     HMODULE core = LoadLibraryA((dir + "vise_core.dll").c_str());
     CHECK(core);
     *(void**)(void*)GetProcAddress(core, "table") = &ui;
+    HMODULE sdl = LoadLibraryA((dir + "SDL3.dll").c_str());
+    CHECK(sdl);
+    pad = (uint32_t*)(void*)GetProcAddress(sdl, "buttons");
     HMODULE mod = LoadLibraryA(argv[1]);
     CHECK(mod);
     auto init = (vise_plugin_entry_fn)(void*)GetProcAddress(mod, "vise_plugin_init");
@@ -274,7 +285,7 @@ int main(int, char** argv)
         uint64_t other[2] = {0x35, 0x44};
         open_wheel(other); left_held = false; frames(); // somebody else's
         open_wheel(car, true, 2); CHECK(((char*)wheel)[0x80] == 0);
-        frames(0.1); CHECK(((char*)wheel)[0x80] == 1 && ((char*)wheel)[0x81] == 1 && wheel[0x78 / 8] == 0x77 && label_text == MAXIMUM);
+        frames(0.1); CHECK(((char*)wheel)[0x80] == 1 && ((char*)wheel)[0x81] == 1 && label_text == MAXIMUM);
         button(car); CHECK(label_text == VERYLOW); button(car); button(car); button(car); button(car);
         CHECK(label_text == MAXIMUM); frames(0.1); CHECK(media() == 10);
         left_held = false; frames();
@@ -299,7 +310,7 @@ int main(int, char** argv)
 
     // The On Demand tab: ours if the game leaves the button alone.
     tab(3); CHECK(((char*)wheel)[0x80] == 0);
-    frames(0.1); CHECK(((char*)wheel)[0x80] == 1 && ((char*)wheel)[0x81] == 1 && label_text == MAXIMUM && wheel[0x78 / 8] == 0x77);
+    frames(0.1); CHECK(((char*)wheel)[0x80] == 1 && ((char*)wheel)[0x81] == 1 && label_text == MAXIMUM);
     triangle = true; frames(0.04); triangle = false; CHECK(label_text == VERYLOW);
     frames(0.3); CHECK(media() == 1); // still music, at its own level
     car_station = on_demand; frames(); CHECK(media() == 1);
@@ -330,6 +341,17 @@ int main(int, char** argv)
     gets_out = true; open_wheel(car); tab(3); frames();
     for (int i = 0; i < 3; ++i) { triangle = true; frames(0.1); triangle = false; frames(0.3); }
     CHECK(media() == before); gets_out = false; left_held = false; frames();
+
+    CHECK(x_is_the_games());
+
+    // To the podcasts, back to the radio and to the podcasts again: X keeps its own words.
+    open_wheel(car); tab(3); frames(); tab(2); frames(); tab(3); frames(); CHECK(x_is_the_games());
+    // A wheel that stays open when Left is let go: another tab shows that it's there.
+    left_held = false; frames(1.0); triangle = true; frames(0.1); triangle = false; frames(); const int still = media();
+    tab(2); tab(3); frames(); triangle = true; frames(0.1); triangle = false; frames(); CHECK(media() != still);
+    for (int i = 0; i < 4; ++i) { triangle = true; frames(0.1); triangle = false; frames(0.3); }
+    CHECK(media() == still && x_is_the_games());
+    gets_out = true; triangle = true; frames(0.1); triangle = false; gets_out = false; frames(); CHECK(media() == still);
 
     // The keys: a step up or down, with a message of the game.
     press(VK_NEXT); CHECK(media() == 5 && notices.size() == 1 && notices[0] == "Podcast volume: Medium");

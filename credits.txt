@@ -1,4 +1,4 @@
-VOLUME PLUS 1.0.1 - CREDITS
+VOLUME PLUS 1.0.2 - CREDITS
 
 
 MADE BY
@@ -20,7 +20,8 @@ https://github.com/realdegrees/VolumeTiers
 letilav0 - VISE (MIT)
 https://github.com/letilav0/VISE
     Loads the mod and gives it the game's functions, keys, texts and messages. Its
-    header files are in the sdk folder of the source and compiled in.
+    header files and the code that reads the controller are in the sdk folder of
+    the source and compiled in.
 
 michaelpopi1 - GTA-VI-Rich-Presence (MIT)
 https://github.com/michaelpopi1/GTA-VI-Rich-Presence
