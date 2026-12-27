@@ -59,9 +59,13 @@ constexpr double kSaveSeconds = 3.0;
 constexpr float kShowSeconds = 2.5f;
 constexpr double kNotTwiceSeconds = 0.25;
 constexpr double kReleasedSeconds = 0.2;
-// The buttons as the game's scripts call them.
-constexpr uint32_t kHoldsWheel = joaat("input_frontend_left");
-constexpr uint32_t kTriangle[] = {joaat("input_frontend_y"), joaat("input_context_y")};
+constexpr double kOpeningSeconds = 1.5;
+// The buttons as the game's scripts call them. Which of the names a button goes
+// by depends on what is open, and asking for the others costs nothing.
+constexpr uint32_t kHoldsWheel[] = {joaat("input_frontend_left"), joaat("input_script_pad_left"), joaat("input_game_menu_left")};
+constexpr uint32_t kTriangle[] = {joaat("input_frontend_y"), joaat("input_script_rup"), joaat("input_context_y"), 0xD596CFB0u};
+// What Triangle does when no wheel is open.
+constexpr uint32_t kGetsInOrOut[] = {joaat("input_veh_exit"), joaat("input_enter")};
 
 struct Frame {
     uint64_t* args;
@@ -115,10 +119,18 @@ struct Mod {
     bool wheel_open = false;
     bool demand_due = false;
     bool demand_shown = false;
+    // The Radio tab of a wheel that has just opened still has to get its button.
+    bool radio_due = false;
+    bool step_shown = false;
+    double since_open = 0.0;
     double left_up = 0.0;
     double since_press = 1.0;
     bool pressed_on_pad = false;
-    bool left_seen = false;
+    // Left was down as the wheel opened, so letting go of it closes the wheel.
+    bool left_holds = false;
+    bool triangle_down = false;
+    // The words we put on the podcast button. As long as they're there, so is the wheel.
+    void* demand_text = nullptr;
     // The wheel whose button shows because of us.
     uintptr_t shown_by_us = 0;
     int wheel_lines = 0;
@@ -435,10 +447,76 @@ void show_on_demand()
     if (!g.demand_shown)
         note("On Demand tab: the button is free, so it's the podcast volume now");
     g.demand_shown = true;
+    g.demand_text = caption;
+    g.triangle_down = true; // one that is down already isn't a press
     show_button(block, 1u);
     notify(block + kButtonLabel);
     notify_button(block);
     show_step(block);
+}
+
+Wheel wheel_for(const Entity& radio)
+{
+    const bool ours = wheel_source(radio) != Source::None;
+    if (radio == g.ped)
+        return ours ? Wheel::Headphones : Wheel::Other;
+    if (radio == g.car)
+        return ours ? Wheel::Car : Wheel::Other;
+    return Wheel::Standing;
+}
+
+// The game may set up the Radio tab before it says whose radio the wheel is for,
+// or before we have noticed what the player listens to. Then the button is still
+// missing, and comes a moment later.
+void show_on_radio()
+{
+    const uintptr_t block = g.block.load(std::memory_order_relaxed);
+    if (!g.radio_due || block == 0u)
+        return;
+    if (g.since_open > kOpeningSeconds) {
+        g.radio_due = false;
+        return;
+    }
+    if (g.standing.low == 0u)
+        return;
+    const Wheel wheel = [] {
+        const std::lock_guard hold(g_lock);
+        return wheel_for(g.standing);
+    }();
+    const bool news = g.wheel.exchange(wheel, std::memory_order_relaxed) != wheel;
+    if (wheel == Wheel::Other || !on_radio_tab(block))
+        return;
+    if (wheel != Wheel::Standing) {
+        uint8_t shown = 0;
+        if (!peek(block + kButtonShown, shown) || shown != 0u)
+            return;
+        void* words = nullptr;
+        if (!peek(block + kButtonLabel, words))
+            return;
+        if (words == nullptr) {
+            words = g.caption == 0u ? nullptr : localized(g.caption);
+            if (words == nullptr || !poke(block + kButtonLabel, words))
+                return;
+            notify(block + kButtonLabel);
+        }
+        note("Radio tab: the button was missing, so we put it there");
+        show_button(block, 1u);
+        notify_button(block);
+    } else if (!news && g.step_shown) {
+        return;
+    }
+    g.step_shown = true;
+    show_step(block);
+}
+
+// Whether the podcast button that we put up is still there.
+bool demand_alive()
+{
+    const uintptr_t block = g.block.load(std::memory_order_relaxed);
+    uint8_t shown = 0;
+    void* words = nullptr;
+    return block != 0u && on_demand_tab(block) && peek(block + kButtonShown, shown) && shown == 1u && peek(block + kButtonLabel, words) &&
+           words == g.demand_text;
 }
 
 // One press of the button. The wheel's script and our own look at the pad can both see the same one.
@@ -462,9 +540,9 @@ void on_array_cleared(Frame* frame)
         g.block.store(array, std::memory_order_relaxed);
         g.tabs.store(0, std::memory_order_relaxed);
         g.wheel_open = true;
-        g.left_up = 0.0;
-        g.left_seen = g.demand_shown = false;
-        g.demand_due = true;
+        g.left_up = g.since_open = 0.0;
+        g.left_holds = g.demand_shown = g.step_shown = false;
+        g.demand_due = g.radio_due = true;
     }
     g.array_cleared(frame);
 }
@@ -483,12 +561,8 @@ void on_tune_callback(Frame* frame)
     const Entity entity = entity_of(frame);
     if (entity.low != 0u && running_script() == kWheelScript) {
         const std::lock_guard hold(g_lock);
-        const bool ours = wheel_source(entity) != Source::None;
         g.standing = entity;
-        g.wheel.store(entity == g.ped   ? (ours ? Wheel::Headphones : Wheel::Other)
-                      : entity == g.car ? (ours ? Wheel::Car : Wheel::Other)
-                                        : Wheel::Standing,
-                      std::memory_order_relaxed);
+        g.wheel.store(wheel_for(entity), std::memory_order_relaxed);
     }
     g.tune_callback(frame);
 }
@@ -751,34 +825,55 @@ void show_notice(Source source, int level)
                            kShowSeconds, nullptr, 0u, &g.notice);
 }
 
-// The wheel stays open as long as Left is held. The game doesn't tell us about
-// Triangle on the On Demand tab, so there we look at the pad.
+// The game doesn't tell us about Triangle on the On Demand tab, so there we look
+// at the pad. Nor does it say when the wheel closes: if Left was down as it
+// opened, it closes when that is let go. If not, Triangle itself tells, since it
+// only gets the player in and out of cars while no wheel is open.
 void watch_wheel(double seconds)
 {
     g.since_press += seconds;
     if (!g.wheel_open || !g.host.has_natives())
         return;
+    g.since_open += seconds;
+    const bool opening = g.since_open <= kReleasedSeconds;
+    show_on_radio();
+    show_on_demand();
+    if (!opening && !g.left_holds && !g.demand_shown)
+        return;
     namespace n = vise::natives;
     const vise::game::NativeInvoker call(g.host);
-    const bool held = call.call<bool>(n::PAD::IS_CONTROL_PRESSED, 0, kHoldsWheel);
-    g.left_seen = g.left_seen || held;
+    // Being down is asked every time, since "just pressed" is only true for one
+    // frame of the game and we don't get to see them all.
+    const auto down = [&call](const auto& buttons) {
+        for (const uint32_t button : buttons)
+            if (call.call<bool>(n::PAD::IS_CONTROL_PRESSED, 0, button))
+                return button;
+        return 0u;
+    };
+    const bool held = down(kHoldsWheel) != 0u;
+    if (opening && held)
+        g.left_holds = true;
     g.left_up = held ? 0.0 : g.left_up + seconds;
-    if (g.left_up > kReleasedSeconds) {
-        if (!g.left_seen)
-            note("the wheel opened, but Left isn't held as far as we can tell");
+    if (g.left_holds && g.left_up > kReleasedSeconds) {
+        g.wheel_open = g.demand_due = g.demand_shown = g.radio_due = false;
+        return;
+    }
+    if (!g.demand_shown)
+        return;
+    const uint32_t triangle = down(kTriangle);
+    const uint32_t leaves = g.left_holds ? 0u : down(kGetsInOrOut);
+    const bool pressed = (triangle | leaves) != 0u && !g.triangle_down;
+    g.triangle_down = (triangle | leaves) != 0u;
+    if (!pressed || g.host.is_menu_open())
+        return;
+    if (leaves != 0u || !demand_alive()) {
+        note(leaves != 0u ? "Triangle gets the player in or out, so the wheel has closed" : "the podcast button is gone, so the wheel has closed");
         g.wheel_open = g.demand_due = g.demand_shown = false;
         return;
     }
-    show_on_demand();
-    if (!g.demand_shown)
-        return;
-    bool pressed = false;
-    for (const uint32_t button : kTriangle)
-        pressed = call.call<bool>(n::PAD::IS_CONTROL_JUST_PRESSED, 0, button) || pressed;
-    if (pressed && !g.host.is_menu_open()) {
-        press_button(Source::Podcast, true);
-        show_step(g.block.load(std::memory_order_relaxed));
-    }
+    note("On Demand tab: Triangle, as " + std::to_string(triangle));
+    press_button(Source::Podcast, true);
+    show_step(g.block.load(std::memory_order_relaxed));
 }
 
 void VISE_CALL on_tick(void*, double seconds)
@@ -888,7 +983,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         return VISE_ERR_ABI_MISMATCH;
     if (g.host)
         return VISE_ERR_ALREADY_REGISTERED;
-    if (const auto status = vise::fill_info(info, "Volume Plus", "1.0.0", "nemo and Claude"); status != VISE_OK)
+    if (const auto status = vise::fill_info(info, "Volume Plus", "1.0.1", "nemo and Claude"); status != VISE_OK)
         return status;
     info->abi_minor = 6;
     g.host = vise::Host(host);

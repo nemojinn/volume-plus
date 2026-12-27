@@ -1,4 +1,4 @@
-VOLUME PLUS 1.0.0
+VOLUME PLUS 1.0.1
 Separate volumes for podcasts, talk shows and music in GTA VI.
 
 

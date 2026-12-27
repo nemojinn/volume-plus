@@ -39,7 +39,7 @@ static std::map<uint64_t, Handler*> detours;
 static std::vector<std::string> logs;
 static vise_tick_fn tick;
 static vise_key_fn key;
-static bool left_held, triangle;
+static bool left_held, triangle, gets_out;
 static bool game_uses_button;
 static std::vector<std::string> notices;
 static uint32_t refuse_hook = 0;
@@ -108,8 +108,9 @@ static vise_status_t VISE_CALL invoke(void*, uint64_t h, vise_native_ctx_v1* c)
     else if (h == n::AUDIO::_GET_ENTITY_RADIO_IS_ON) give({(uint64_t)car_on});
     else if (h == n::AUDIO::_GET_PLAYER_RADIO_STATION_HASH) give({player_station});
     else if (h == n::AUDIO::_GET_ENTITY_RADIO_STATION) give({c->args[0] == ped[0] ? ped_station : car_station});
-    else if (h == n::PAD::IS_CONTROL_PRESSED) give({c->args[1] == hash("input_frontend_left") && left_held});
-    else if (h == n::PAD::IS_CONTROL_JUST_PRESSED) give({c->args[1] == hash("input_frontend_y") && triangle});
+    else if (h == n::PAD::IS_CONTROL_PRESSED)
+        give({(c->args[1] == hash("input_frontend_left") && left_held) || (c->args[1] == hash("input_script_rup") && triangle) ||
+              (c->args[1] == hash("input_veh_exit") && triangle && gets_out)});
     else { std::printf("unexpected native %llx\n", (unsigned long long)h); return VISE_ERR_NOT_FOUND; }
     return VISE_OK;
 }
@@ -126,14 +127,17 @@ static uint64_t wheel[64];
 static const uint32_t VERYLOW = 0x4C414201, MAXIMUM = 0x4C414202, VOLUME = 0x4C414203;
 static const uint64_t MODEL = 0xAAE9639C;
 static uint64_t at(int offset) { return (uint64_t)wheel + offset; }
-static void open_wheel(uint64_t* who)
+static void open_wheel(uint64_t* who, bool left = true, int early_tab = -1);
+static void tab(int number);
+static void open_wheel(uint64_t* who, bool left, int early_tab)
 {
     std::memset(wheel, 0, sizeof wheel);
     label_text = 0;
-    left_held = true;
+    left_held = left;
     run_script(0x5B5EEFFE);
     call(0x044CC810, {MODEL, at(0)});
     for (int i = 0; i < 4; ++i) call(0x044CC770, {MODEL, at(0)});
+    if (early_tab >= 0) tab(early_tab); // before it says whose radio this is
     call(0x04BF0D50, {who[0], who[1], 0});
 }
 static void tab(int number)
@@ -265,6 +269,22 @@ int main(int, char** argv)
     tab(1); CHECK(((char*)wheel)[0x80] == 0 && ((char*)wheel)[0x81] == 0);
     left_held = false; frames();
 
+    // The very first wheel in a car: the tab is set up before the game says whose radio it is.
+    {
+        uint64_t other[2] = {0x35, 0x44};
+        open_wheel(other); left_held = false; frames(); // somebody else's
+        open_wheel(car, true, 2); CHECK(((char*)wheel)[0x80] == 0);
+        frames(0.1); CHECK(((char*)wheel)[0x80] == 1 && ((char*)wheel)[0x81] == 1 && wheel[0x78 / 8] == 0x77 && label_text == MAXIMUM);
+        button(car); CHECK(label_text == VERYLOW); button(car); button(car); button(car); button(car);
+        CHECK(label_text == MAXIMUM); frames(0.1); CHECK(media() == 10);
+        left_held = false; frames();
+    }
+
+    // Straight into another car and onto the wheel, before the mod has noticed the car.
+    car[0] = 0x36; open_wheel(car); tab(2); CHECK(((char*)wheel)[0x80] == 0);
+    frames(0.3); CHECK(((char*)wheel)[0x80] == 1 && label_text == MAXIMUM);
+    left_held = false; frames(); car[0] = 0x33; frames();
+
     // Music has the car's own volume, and a level next to it.
     car_station = some_station; frames(); CHECK(media() == 8);
     open_wheel(car); tab(2); CHECK(label_text == HIGH);
@@ -295,6 +315,21 @@ int main(int, char** argv)
     open_wheel(car); label_text = 0; tab(3); frames(); CHECK(((char*)wheel)[0x80] == 1 && label_text == 0 && logged("uses the button itself"));
     triangle = true; frames(0.04); triangle = false; frames(); CHECK(media() == 8);
     game_uses_button = false; left_held = false; frames();
+
+    // A pad whose Left we can't see: the podcast button works all the same.
+    const int before = media();
+    open_wheel(car, false); tab(3); frames(1.0);
+    CHECK(((char*)wheel)[0x80] == 1 && label_text == HIGH);
+    triangle = true; frames(0.3); triangle = false; frames(); // held for a while: one press
+    CHECK(label_text == MAXIMUM && media() == 10);
+    triangle = true; frames(0.04); triangle = false; frames(); CHECK(label_text == VERYLOW && media() == 1);
+    // The wheel is closed. Triangle gets the player out, and that's it, also the next time.
+    gets_out = true; triangle = true; frames(0.1); triangle = false; frames(); CHECK(media() == 1);
+    gets_out = false; triangle = true; frames(0.1); triangle = false; frames(); CHECK(media() == 1);
+    // Where Left is seen, getting out doesn't matter as long as the wheel is open.
+    gets_out = true; open_wheel(car); tab(3); frames();
+    for (int i = 0; i < 3; ++i) { triangle = true; frames(0.1); triangle = false; frames(0.3); }
+    CHECK(media() == before); gets_out = false; left_held = false; frames();
 
     // The keys: a step up or down, with a message of the game.
     press(VK_NEXT); CHECK(media() == 5 && notices.size() == 1 && notices[0] == "Podcast volume: Medium");
